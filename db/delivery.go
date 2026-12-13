@@ -20,7 +20,8 @@ type Delivery struct {
 	Parts              []DeliveryPart
 	NextPart, Attempts int
 	NextAt             int64
-	CursorID           int64
+	CursorID           int64 // legacy single-cursor deliveries
+	MessageIDs         []int64
 	Checkpoint         time.Time
 	Daily              string
 	Group              bool
@@ -34,15 +35,19 @@ func (db *DB) SaveDelivery(ctx context.Context, d Delivery) error {
 	if err != nil {
 		return err
 	}
+	ids, err := json.Marshal(d.MessageIDs)
+	if err != nil {
+		return err
+	}
 	tx, err := db.conn.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO summary_deliveries
-		(delivery_key, chat_id, status_id, parts, created_at, cursor_id, checkpoint, daily, is_group, attempts)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT attempts FROM daily_runs WHERE group_id=? AND day=?),0))`,
-		d.Key, d.ChatID, d.StatusID, parts, time.Now().Unix(), d.CursorID, d.Checkpoint.UTC(), d.Daily, d.Group, d.ChatID, d.Daily); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO summary_deliveries
+		(delivery_key, chat_id, status_id, parts, created_at, cursor_id, checkpoint, daily, is_group, message_ids, attempts)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT attempts FROM daily_runs WHERE group_id=? AND day=?),0)) ON CONFLICT(delivery_key) DO NOTHING`,
+		d.Key, d.ChatID, d.StatusID, parts, time.Now().Unix(), d.CursorID, d.Checkpoint.UTC(), d.Daily, d.Group, string(ids), d.ChatID, d.Daily); err != nil {
 		return err
 	}
 	if d.UpdateID != 0 {
@@ -53,14 +58,17 @@ func (db *DB) SaveDelivery(ctx context.Context, d Delivery) error {
 	return tx.Commit()
 }
 
-const deliveryFields = `delivery_key, chat_id, status_id, parts, next_part, attempts, next_at, cursor_id, checkpoint, daily, is_group`
+const deliveryFields = `delivery_key, chat_id, status_id, parts, next_part, attempts, next_at, cursor_id, checkpoint, daily, is_group, message_ids`
 
 func scanDelivery(row interface{ Scan(...any) error }) (*Delivery, error) {
 	var d Delivery
-	var raw []byte
+	var raw, ids []byte
 	err := row.Scan(&d.Key, &d.ChatID, &d.StatusID, &raw, &d.NextPart,
-		&d.Attempts, &d.NextAt, &d.CursorID, &d.Checkpoint, &d.Daily, &d.Group)
+		&d.Attempts, &d.NextAt, &d.CursorID, &d.Checkpoint, &d.Daily, &d.Group, &ids)
 	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(ids, &d.MessageIDs); err != nil {
 		return nil, err
 	}
 	return &d, json.Unmarshal(raw, &d.Parts)
@@ -145,7 +153,21 @@ func (db *DB) ConfirmPart(ctx context.Context, d *Delivery) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if d.CursorID > 0 {
+	if len(d.MessageIDs) > 0 {
+		ids, err := json.Marshal(d.MessageIDs)
+		if err != nil {
+			return err
+		}
+		query := `UPDATE messages SET manual_done=1 WHERE group_id=? AND id IN (SELECT value FROM json_each(?))`
+		if d.Daily != "" {
+			query = `UPDATE messages SET daily_done=1 WHERE group_id=? AND id IN (SELECT value FROM json_each(?))`
+		}
+		if _, err = tx.ExecContext(ctx, query, d.ChatID, string(ids)); err != nil {
+			return err
+		}
+	}
+	// Preserve pre-upgrade cutoffs, but never advance them for an exact batch.
+	if d.CursorID > 0 || (len(d.MessageIDs) > 0 && d.Daily == "") {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO summary_cursors (group_id,last_id,legacy_max_id)
 			VALUES (?,?,0) ON CONFLICT(group_id) DO UPDATE SET last_id=MAX(last_id,excluded.last_id)`,
 			d.ChatID, d.CursorID); err != nil {
@@ -157,6 +179,11 @@ func (db *DB) ConfirmPart(ctx context.Context, d *Delivery) error {
 		}
 	}
 	if d.Daily != "" {
+		if len(d.MessageIDs) == 0 {
+			if _, err := tx.ExecContext(ctx, `UPDATE messages SET daily_done=1 WHERE group_id=? AND timestamp<=?`, d.ChatID, d.Checkpoint.UTC()); err != nil {
+				return err
+			}
+		}
 		if err := setDailyRun(ctx, tx, d.ChatID, d.Checkpoint, "delivered"); err != nil {
 			return err
 		}
@@ -203,4 +230,35 @@ func setDailyRun(ctx context.Context, conn messageWriter, groupID int64, at time
 
 func (db *DB) SetDailyRun(ctx context.Context, groupID int64, at time.Time, state string) error {
 	return setDailyRun(ctx, db.conn, groupID, at, state)
+}
+
+func (db *DB) seedDailyCoverage() error {
+	tx, err := db.conn.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	result, err := tx.Exec(`INSERT OR IGNORE INTO bot_config(key,value) VALUES ('daily_coverage_v1','1')`)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		if _, err := tx.Exec(`UPDATE messages SET daily_done=1 WHERE timestamp <=
+ (SELECT last_daily_summary FROM group_schedules WHERE group_id=messages.group_id)`); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// GetDailyBatch keeps the oldest outstanding messages first across quiet days.
+func (db *DB) GetDailyBatch(ctx context.Context, groupID int64, since, until time.Time, limit int) ([]Message, error) {
+	defer db.metrics.DBGet.Start()()
+	return scanMessageRows(db.conn.QueryContext(ctx, `SELECT id,group_id,user_hash,text,timestamp,forwarded_from,tg_message_id,reply_to_tg_id
+ FROM messages WHERE group_id=? AND daily_done=0 AND timestamp>=? AND timestamp<=?
+ ORDER BY timestamp,id LIMIT ?`, groupID, since.UTC(), until.UTC(), limit))
 }

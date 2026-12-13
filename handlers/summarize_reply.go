@@ -124,13 +124,13 @@ func (b *Bot) summarizeSingleReply(ctx context.Context, groupID, cmdMsgID int64,
 		content, ferr := b.fetchURL(ctx, link, b.cfg.URLMaxChars)
 		if ferr != nil {
 			lastLinkErr = ferr
-			logger.Warn().Err(ferr).Str("url", link).Msg("reply-summarize: failed to fetch URL")
+			logger.Warn().Str("error_type", fmt.Sprintf("%T", ferr)).Msg("reply-summarize: failed to fetch URL")
 			continue
 		}
 		summary, serr := b.summarizer.SummarizeURL(ctx, link, content, instructions)
 		if serr != nil {
 			lastLinkErr = serr
-			logger.Warn().Err(serr).Str("url", link).Msg("reply-summarize: failed to summarize URL")
+			logger.Warn().Str("error_type", fmt.Sprintf("%T", serr)).Msg("reply-summarize: failed to summarize URL")
 			continue
 		}
 		if summary = strings.TrimSpace(summary); summary != "" {

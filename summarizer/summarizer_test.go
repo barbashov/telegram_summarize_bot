@@ -841,3 +841,10 @@ func TestSummarizeByTopicsConcurrentNoRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestFormattedTopicTitlePreservesSource(t *testing.T) {
+	raw := FormatTelegramSummary(&StructuredSummary{Topics: []TopicSummary{{Title: "Вопрос\n[тема](x)", FirstTgMessageID: 5, Summary: "Ответ"}}}, -100123)
+	if !strings.Contains(raw, `[**1. Вопрос \[тема\](x)**](https://t.me/c/123/5)`) {
+		t.Fatal(raw)
+	}
+}

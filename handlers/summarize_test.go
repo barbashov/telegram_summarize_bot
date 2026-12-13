@@ -282,3 +282,20 @@ func TestHandleSummarizeDeliveryFailureDoesNotCommitCheckpoint(t *testing.T) {
 		t.Fatal("expected rate-limit slot to be released after delivery failure")
 	}
 }
+
+func TestManualSummaryContextLimitLeavesRemainder(t *testing.T) {
+	sum := &fakeSummarizer{summary: &summarizer.StructuredSummary{TLDR: "кратко", Covered: 1}}
+	b, s, _ := newTestBot(t, sum)
+	defer func() { _ = s.Close() }()
+	now := time.Now()
+	for i := 1; i <= 2; i++ {
+		if err := s.AddMessage(t.Context(), &db.Message{GroupID: 42, TgMessageID: int64(i), Timestamp: now, Text: "пример"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b.handleSummarize(t.Context(), summarizeUpdate(), nil)
+	batch, err := s.GetSummaryBatch(t.Context(), 42, now.Add(-time.Hour), 10)
+	if err != nil || len(batch) != 1 || batch[0].TgMessageID != 2 {
+		t.Fatal(batch, err)
+	}
+}

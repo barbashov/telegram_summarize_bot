@@ -41,6 +41,7 @@ func (b *Bot) handleSummarize(ctx context.Context, update telego.Update, args []
 	key := fmt.Sprintf("manual:%d", groupID)
 	pending, err := b.db.GetDelivery(ctx, key)
 	if err != nil {
+		retryCommand(ctx)
 		b.sendMessage(ctx, groupID, "Ошибка получения сообщений.")
 		return
 	}
@@ -51,6 +52,7 @@ func (b *Bot) handleSummarize(ctx context.Context, update telego.Update, args []
 	since := time.Now().Add(-time.Duration(hours) * time.Hour)
 	messages, err := b.db.GetSummaryBatch(ctx, groupID, since, b.cfg.MaxMessages+1)
 	if err != nil {
+		retryCommand(ctx)
 		logger.Error().Err(err).Msg("failed to get messages")
 		b.sendMessage(ctx, groupID, "Ошибка получения сообщений.")
 		return
@@ -63,7 +65,6 @@ func (b *Bot) handleSummarize(ctx context.Context, update telego.Update, args []
 	if truncated {
 		messages = messages[:b.cfg.MaxMessages]
 	}
-	cursor := messages[len(messages)-1].ID
 	sort.SliceStable(messages, func(i, j int) bool { return messages[i].Timestamp.Before(messages[j].Timestamp) })
 
 	allowed, grant := b.rateLimiter.Allow(groupID)
@@ -94,13 +95,18 @@ func (b *Bot) handleSummarize(ctx context.Context, update telego.Update, args []
 		return
 	}
 
+	if summary != nil && summary.Covered > 0 && summary.Covered < len(messages) {
+		messages = messages[:summary.Covered]
+		truncated = true
+	}
+	ids := batchIDs(messages)
 	raw := summarizer.FormatTelegramSummary(summary, groupID)
 	if truncated {
-		raw += fmt.Sprintf("\n\n⚠️ В периоде больше %d сообщений. Запустите суммаризацию ещё раз для продолжения.", b.cfg.MaxMessages)
+		raw += fmt.Sprintf("\n\n⚠️ Обработано сообщений: %d. Запустите суммаризацию ещё раз для продолжения.", len(messages))
 	}
 	checkpoint := messages[len(messages)-1].Timestamp
 	committed = b.deliver(ctx, db.Delivery{Key: key, ChatID: groupID, StatusID: statusMsgID,
-		Group: true, CursorID: cursor, Checkpoint: checkpoint}, raw)
+		Group: true, MessageIDs: ids, Checkpoint: checkpoint}, raw)
 }
 
 func (b *Bot) loadGroupSummaryInstructions(ctx context.Context, groupID int64) string {
@@ -113,4 +119,12 @@ func (b *Bot) loadGroupSummaryInstructions(ctx context.Context, groupID int64) s
 		return ""
 	}
 	return item.Instructions
+}
+
+func batchIDs(messages []db.Message) []int64 {
+	ids := make([]int64, len(messages))
+	for i, m := range messages {
+		ids[i] = m.ID
+	}
+	return ids
 }

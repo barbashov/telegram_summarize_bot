@@ -64,7 +64,7 @@ func (b *Bot) acceptUpdate(ctx context.Context, update telego.Update) (bool, err
 			b.handleEditedMessage(ctx, msg)
 			return false, nil
 		}
-		return false, b.db.ApplyMessageEdit(ctx, msg.Chat.ID, int64(msg.MessageID), text, date, int64(update.UpdateID))
+		return false, b.db.ApplyMessageEdit(ctx, msg.Chat.ID, int64(msg.MessageID), text, date, int64(update.UpdateID), extractPhotoRecords(msg))
 	}
 	msg := update.Message
 	if msg == nil || msg.From == nil {
@@ -113,13 +113,13 @@ func (b *Bot) queueUpdate(ctx context.Context, update telego.Update) error {
 	}
 	// Only retain the IDs needed to send setup help to a non-admin.
 	if msg := update.Message; msg != nil && msg.Chat.Type == "private" && !b.cfg.IsAdminUser(msg.From.ID) {
-		update.Message = &telego.Message{Chat: msg.Chat, From: &telego.User{ID: msg.From.ID}}
+		update.Message = &telego.Message{Chat: telego.Chat{ID: msg.Chat.ID, Type: "private"}, From: &telego.User{ID: msg.From.ID}}
 	}
 	payload, err := json.Marshal(update)
 	if err != nil {
 		return err
 	}
-	return b.db.QueueUpdate(ctx, int64(update.UpdateID), payload)
+	return b.db.QueueUpdate(ctx, int64(update.UpdateID), updateChatID(update), payload)
 }
 
 func (b *Bot) dispatchUpdate(ctx context.Context, update telego.Update) {
@@ -132,7 +132,11 @@ func (b *Bot) dispatchUpdate(ctx context.Context, update telego.Update) {
 		b.handlePrivateCommand(ctx, update)
 	case update.Message != nil:
 		allowed, err := b.db.IsGroupAllowed(ctx, update.Message.Chat.ID)
-		if err != nil || !allowed {
+		if err != nil {
+			retryCommand(ctx)
+			return
+		}
+		if !allowed {
 			return
 		}
 		text, entities := replyTextAndEntities(update.Message)

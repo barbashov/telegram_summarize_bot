@@ -71,6 +71,7 @@ type ImageDescription struct {
 	CreatedAt    time.Time
 	LastUsedAt   time.Time
 	Error        string
+	RetryAt      int64
 }
 
 // UserHash returns an 8-char hex string derived from HMAC-SHA256(userID‖groupID, salt).
@@ -330,6 +331,13 @@ func (db *DB) migrate() error {
 
 	// Additive migrations: add columns that may not exist in older databases.
 	additiveMigrations := []struct{ table, column, colDef string }{
+		{"image_descriptions", "retry_at", "INTEGER NOT NULL DEFAULT 0"},
+		{"messages", "manual_done", "INTEGER NOT NULL DEFAULT 0"},
+		{"messages", "daily_done", "INTEGER NOT NULL DEFAULT 0"},
+		{"summary_deliveries", "message_ids", "TEXT NOT NULL DEFAULT '[]'"},
+		{"update_jobs", "chat_id", "INTEGER NOT NULL DEFAULT 0"},
+		{"update_jobs", "next_at", "INTEGER NOT NULL DEFAULT 0"},
+		{"update_jobs", "attempts", "INTEGER NOT NULL DEFAULT 0"},
 		{"messages", "forwarded_from", "TEXT"},
 		{"known_groups", "username", "TEXT NOT NULL DEFAULT ''"},
 		{"messages", "tg_message_id", "INTEGER"},
@@ -341,6 +349,14 @@ func (db *DB) migrate() error {
 		if err := db.addColumnIfNotExists(m.table, m.column, m.colDef); err != nil {
 			return err
 		}
+	}
+
+	if _, err := db.conn.Exec(`CREATE INDEX IF NOT EXISTS idx_pending_chat ON update_jobs(chat_id,created_at,update_id) WHERE payload IS NOT NULL`); err != nil {
+		return err
+	}
+	// Seed old daily checkpoints once. Later deliveries cover exact IDs, including late arrivals.
+	if err := db.seedDailyCoverage(); err != nil {
+		return err
 	}
 
 	// Deduplication index on Telegram message identity.
@@ -483,7 +499,7 @@ func (db *DB) AddMessageWithPhotos(ctx context.Context, msg *Message, photos []P
 	if err != nil {
 		return err
 	}
-	if id != 0 {
+	if inserted && id != 0 {
 		if err := addPhotos(ctx, tx, id, photos); err != nil {
 			return err
 		}
@@ -632,10 +648,10 @@ func (db *DB) GetImageDescription(ctx context.Context, fileUniqueID string) (*Im
 	}
 	var d ImageDescription
 	err := db.conn.QueryRowContext(ctx,
-		`SELECT file_unique_id, description, model, created_at, last_used_at, error
+		`SELECT file_unique_id, description, model, created_at, last_used_at, error, retry_at
 		 FROM image_descriptions WHERE file_unique_id = ?`,
 		fileUniqueID,
-	).Scan(&d.FileUniqueID, &d.Description, &d.Model, &d.CreatedAt, &d.LastUsedAt, &d.Error)
+	).Scan(&d.FileUniqueID, &d.Description, &d.Model, &d.CreatedAt, &d.LastUsedAt, &d.Error, &d.RetryAt)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -659,15 +675,16 @@ func (db *DB) PutImageDescription(ctx context.Context, d ImageDescription) error
 		d.LastUsedAt = now
 	}
 	_, err := db.conn.ExecContext(ctx,
-		`INSERT INTO image_descriptions (file_unique_id, description, model, created_at, last_used_at, error)
-		 VALUES (?, ?, ?, ?, ?, ?)
+		`INSERT INTO image_descriptions (file_unique_id, description, model, created_at, last_used_at, error, retry_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(file_unique_id) DO UPDATE SET
 			description  = excluded.description,
 			model        = excluded.model,
 			created_at   = excluded.created_at,
 			last_used_at = excluded.last_used_at,
-			error        = excluded.error`,
-		d.FileUniqueID, d.Description, d.Model, d.CreatedAt.UTC(), d.LastUsedAt.UTC(), d.Error,
+			error        = excluded.error,
+			retry_at     = excluded.retry_at`,
+		d.FileUniqueID, d.Description, d.Model, d.CreatedAt.UTC(), d.LastUsedAt.UTC(), d.Error, d.RetryAt,
 	)
 	return err
 }
@@ -718,8 +735,7 @@ func (db *DB) GetMessages(ctx context.Context, groupID int64, since time.Time, l
 		var forwardedFrom sql.NullString
 		var tgMessageID, replyToTgID sql.NullInt64
 		if err := rows.Scan(&msg.ID, &msg.GroupID, &msg.UserHash, &msg.Text, &msg.Timestamp, &forwardedFrom, &tgMessageID, &replyToTgID); err != nil {
-			logger.Error().Err(err).Msg("failed to scan message")
-			continue
+			return nil, err
 		}
 		msg.ForwardedFrom = forwardedFrom.String
 		msg.TgMessageID = tgMessageID.Int64
@@ -762,7 +778,7 @@ func (db *DB) GetSummaryBatch(ctx context.Context, groupID int64, since time.Tim
 	rows, err := db.conn.QueryContext(ctx, `SELECT m.id, m.group_id, m.user_hash, m.text, m.timestamp,
 		m.forwarded_from, m.tg_message_id, m.reply_to_tg_id
 		FROM messages m LEFT JOIN summary_cursors c ON c.group_id=m.group_id
-		WHERE m.group_id=? AND m.id>COALESCE(c.last_id, 0) AND m.timestamp>=?
+		WHERE m.group_id=? AND m.manual_done=0 AND m.id>COALESCE(c.last_id, 0) AND m.timestamp>=?
 		AND (c.legacy_since IS NULL OR m.id > c.legacy_max_id OR m.timestamp>=strftime('%Y-%m-%d %H:%M:%S', substr(c.legacy_since,1,19)))
 		ORDER BY m.id LIMIT ?`, groupID, since.UTC(), limit)
 	return scanMessageRows(rows, err)
@@ -780,8 +796,7 @@ func scanMessageRows(rows *sql.Rows, err error) ([]Message, error) {
 		var forwardedFrom sql.NullString
 		var tgMessageID, replyToTgID sql.NullInt64
 		if err := rows.Scan(&msg.ID, &msg.GroupID, &msg.UserHash, &msg.Text, &msg.Timestamp, &forwardedFrom, &tgMessageID, &replyToTgID); err != nil {
-			logger.Error().Err(err).Msg("failed to scan message")
-			continue
+			return nil, err
 		}
 		msg.ForwardedFrom = forwardedFrom.String
 		msg.TgMessageID = tgMessageID.Int64

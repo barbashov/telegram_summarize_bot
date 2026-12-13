@@ -39,8 +39,9 @@ func (f *fakeDeps) EditWithRetry(_ context.Context, chatID, msgID int64, text st
 	f.editTexts = append(f.editTexts, text)
 }
 
-func (f *fakeDeps) EditFormattedWithRetry(_ context.Context, chatID, msgID int64, text string) {
+func (f *fakeDeps) DeliverSummary(_ context.Context, chatID, msgID int64, text string) bool {
 	f.editTexts = append(f.editTexts, text)
+	return true
 }
 
 type fakeTelegram struct {
@@ -93,6 +94,7 @@ type fakeRateLimiter struct {
 	allowed bool
 }
 
+func (f *fakeRateLimiter) Release(_ int64, _ time.Time)        {}
 func (f *fakeRateLimiter) Allow(_ int64) (bool, time.Time)     { return f.allowed, time.Now() }
 func (f *fakeRateLimiter) RemainingTime(_ int64) time.Duration { return 30 * time.Second }
 

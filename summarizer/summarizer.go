@@ -37,6 +37,7 @@ type PhotoLookup interface {
 type Summarizer struct {
 	client              provider.LLMClient
 	model               string
+	contextWindow       int
 	metrics             *metrics.Metrics
 	replyThreads        bool
 	replyThreadDepth    int // ancestry breadcrumb depth in 24h prompts; 0 => default
@@ -60,8 +61,9 @@ type TopicSummary struct {
 }
 
 type StructuredSummary struct {
-	TLDR   string         `json:"tldr"`
-	Topics []TopicSummary `json:"topics"`
+	Covered int            `json:"-"` // Number of input messages included in this batch.
+	TLDR    string         `json:"tldr"`
+	Topics  []TopicSummary `json:"topics"`
 }
 
 type topicClusterResponse struct {
@@ -133,7 +135,9 @@ func (s *Summarizer) retrySleep(ctx context.Context, attempt int) error {
 }
 
 func (s *Summarizer) complete(ctx context.Context, operation, systemPrompt, userPrompt string, maxTokens int, temperature float32) (provider.CompletionResponse, error) {
-	logger.Debug().Str("model", s.model).Int("max_tokens", maxTokens).Int("prompt_len", len(userPrompt)).Msg("LLM request started")
+	if s.contextWindow > 0 && promptCost(systemPrompt, userPrompt, maxTokens) > s.contextWindow {
+		return provider.CompletionResponse{}, &provider.APIError{HTTPStatusCode: 413, Message: "input exceeds configured context budget"}
+	}
 	resp, err := s.client.Complete(ctx, provider.CompletionRequest{
 		Model: s.model,
 		Messages: []provider.Message{
@@ -170,12 +174,20 @@ func (s *Summarizer) SummarizeByTopics(ctx context.Context, messages []db.Messag
 	// shared *Summarizer), so concurrent summaries don't race on it.
 	descriptions := s.resolveImageDescriptions(ctx, messages)
 
+	messages = s.fitBatch(messages, topicMax, additionalInstructions, descriptions)
+	if len(messages) == 0 {
+		return nil, errors.New("one message exceeds the configured context window")
+	}
 	clusters, err := s.ClusterTopics(ctx, messages, topicMax, descriptions)
 	if err != nil {
 		return nil, err
 	}
 
-	return s.SummarizeTopics(ctx, messages, clusters, additionalInstructions, descriptions)
+	result, err := s.SummarizeTopics(ctx, messages, clusters, additionalInstructions, descriptions)
+	if err == nil {
+		result.Covered = len(messages)
+	}
+	return result, err
 }
 
 // resolveImageDescriptions returns a map from message ID to a slice of
@@ -530,7 +542,10 @@ func FormatTelegramSummary(summary *StructuredSummary, groupID int64) string {
 
 	for i, topic := range summary.Topics {
 		sb.WriteString("\n\n")
-		title := fmt.Sprintf("%d. %s", i+1, strings.TrimSpace(topic.Title))
+		// The title is a link label, not a second Markdown document.
+		label := strings.Join(strings.Fields(topic.Title), " ")
+		label = strings.NewReplacer(`\`, `\\`, `[`, `\[`, `]`, `\]`, `*`, `\*`, `_`, `\_`).Replace(label)
+		title := fmt.Sprintf("%d. %s", i+1, label)
 		if link := telegramMsgLink(groupID, topic.FirstTgMessageID); link != "" {
 			fmt.Fprintf(&sb, "[**%s**](%s)", title, link)
 		} else {
@@ -857,4 +872,11 @@ var markdownReplacer = strings.NewReplacer(
 
 func EscapeMarkdown(text string) string {
 	return markdownReplacer.Replace(strings.TrimSpace(text))
+}
+
+func (s *Summarizer) VisionStats() (hits, misses int64, active int) {
+	if d, ok := s.describer.(*CachedDescriber); ok {
+		return d.Stats()
+	}
+	return 0, 0, 0
 }

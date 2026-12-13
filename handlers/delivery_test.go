@@ -59,3 +59,14 @@ func TestDeliveryResumesAfterTailFailure(t *testing.T) {
 		t.Fatalf("checkpoint after recovery: %v, %v", last, err)
 	}
 }
+
+func TestOversizedReplyLimited(t *testing.T) {
+	b, s, fake := newTestBot(t, &fakeSummarizer{})
+	defer func() { _ = s.Close() }()
+	if !b.DeliverSummary(t.Context(), 42, 1, strings.Repeat("x", 11*telegramMessageLimit)) {
+		t.Fatal("delivery failed")
+	}
+	if len(fake.sentTexts) != 9 || !strings.Contains(fake.sentTexts[8], "слишком длинная") {
+		t.Fatal("missing delivery cap or warning")
+	}
+}

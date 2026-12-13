@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	oaierr "github.com/openai/openai-go/v3"
 )
@@ -261,11 +262,15 @@ func TestWrapResponsesError(t *testing.T) {
 	t.Run("wraps oai Error", func(t *testing.T) {
 		err := wrapResponsesError(&oaierr.Error{
 			StatusCode: 429,
+			Response:   &http.Response{Header: http.Header{"Retry-After": {"120"}}},
 			Message:    "rate limited",
 		})
 		apiErr, ok := err.(*APIError)
 		if !ok {
 			t.Fatalf("expected *APIError, got %T", err)
+		}
+		if apiErr.RetryAfter != 2*time.Minute {
+			t.Errorf("retry after %s", apiErr.RetryAfter)
 		}
 		if apiErr.HTTPStatusCode != 429 {
 			t.Errorf("status = %d, want 429", apiErr.HTTPStatusCode)

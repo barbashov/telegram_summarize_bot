@@ -143,3 +143,65 @@ func TestLegacyCursorIncludesBoundarySecondAndLateNewRows(t *testing.T) {
 		t.Fatalf("batch=%+v err=%v", got, err)
 	}
 }
+
+func TestExactCoverageAcrossWindowsAndRestart(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "coverage.db")
+	open := func() *DB {
+		s, e := New(path, metrics.New())
+		if e != nil {
+			t.Fatal(e)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		return s
+	}
+	s := open()
+	now := time.Now().UTC()
+	for i, age := range []time.Duration{5 * time.Hour, 10 * time.Minute} {
+		if err := s.AddMessage(ctx, &Message{GroupID: 42, TgMessageID: int64(i + 1), Text: "test", Timestamp: now.Add(-age)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	get := func(hours int) []Message {
+		rows, e := s.GetSummaryBatch(ctx, 42, now.Add(-time.Duration(hours)*time.Hour), 100)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return rows
+	}
+	one := get(1)
+	if len(one) != 1 {
+		t.Fatal(one)
+	}
+	d := Delivery{Key: "manual:42", ChatID: 42, MessageIDs: []int64{one[0].ID}, Checkpoint: now, Parts: []DeliveryPart{{Text: "one"}, {Text: "two"}}}
+	if err := s.SaveDelivery(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ConfirmPart(ctx, &d); err != nil {
+		t.Fatal(err)
+	}
+	if len(get(24)) != 2 {
+		t.Fatal("covered a partial delivery")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = open()
+	pending, err := s.GetDelivery(ctx, d.Key)
+	if err != nil || pending == nil || pending.NextPart != 1 {
+		t.Fatal(pending, err)
+	}
+	if err := s.ConfirmPart(ctx, pending); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = open()
+	if got := get(24); len(got) != 1 || got[0].TgMessageID != 1 {
+		t.Fatal(got)
+	}
+	if daily, err := s.GetDailyBatch(ctx, 42, now.Add(-24*time.Hour), now, 100); err != nil || len(daily) != 2 {
+		t.Fatal(daily, err)
+	}
+}

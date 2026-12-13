@@ -28,7 +28,7 @@ const codexStreamWithKeepalives = "event: response.created\n" +
 	"event: response.completed\n" +
 	"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\"," +
 	"\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello\"}]}]," +
-	"\"usage\":{\"input_tokens\":10,\"output_tokens\":2,\"total_tokens\":12}}}\n\n"
+	"\"usage\":{\"input_tokens\":10,\"input_tokens_details\":{\"cached_tokens\":7},\"output_tokens\":2,\"total_tokens\":12}}}\n\n"
 
 func newStreamingTestClient(t *testing.T, contentType, body string) *responsesClient {
 	t.Helper()
@@ -70,6 +70,9 @@ func TestStreamingToleratesKeepaliveBlocks(t *testing.T) {
 			}
 			if resp.Content != "hello" {
 				t.Errorf("Content = %q, want %q", resp.Content, "hello")
+			}
+			if resp.Usage.CachedInputTokens != 7 {
+				t.Fatalf("cached tokens: %d", resp.Usage.CachedInputTokens)
 			}
 			if resp.Usage.TotalTokens != 12 {
 				t.Errorf("TotalTokens = %d, want 12", resp.Usage.TotalTokens)

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/mymmrac/telego"
+	"telegram_summarize_bot/db"
 	"telegram_summarize_bot/logger"
 )
 
@@ -20,12 +21,12 @@ func (b *Bot) poll(ctx context.Context) error {
 	defer cancel()
 	var last atomic.Int64
 	mark := func() {
-		last.Store(time.Now().Unix())
 		// File content contains no application data.
 		if err := writeHeartbeat(); err != nil {
 			logger.Warn().Err(err).Msg("write polling heartbeat")
 		}
 	}
+	last.Store(time.Now().Unix())
 	mark()
 	watchdog := make(chan struct{})
 	go func() {
@@ -50,7 +51,21 @@ func (b *Bot) poll(ctx context.Context) error {
 	}}
 	for ctx.Err() == nil {
 		updates, err := b.telegram.GetUpdates(ctx, params)
-		if err == nil {
+		if ctx.Err() != nil {
+			break
+		}
+		outage := b.metrics.ObservePoll(time.Now(), err == nil)
+		if err != nil {
+			b.metrics.RecordError("poll_api", "Не удалось получить обновления Telegram")
+		} else {
+			if outage >= 3*time.Minute {
+				logger.Info().Dur("duration", outage).Msg("Telegram polling recovered")
+				b.inflight.Go(func() {
+					notifyCtx, stop := context.WithTimeout(ctx, 10*time.Second)
+					defer stop()
+					b.NotifyUsers(notifyCtx, fmt.Sprintf("✅ Получение обновлений восстановлено. Сбой длился %s.", outage.Round(time.Second)))
+				})
+			}
 			if len(updates) == 0 {
 				params.Offset = 0
 			}
@@ -59,7 +74,9 @@ func (b *Bot) poll(ctx context.Context) error {
 				writeCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 				err = b.queueUpdate(writeCtx, update)
 				stop()
+				b.metrics.ObserveWrite(time.Now(), err == nil)
 				if err != nil {
+					b.metrics.RecordError("poll_storage", "Не удалось записать обновление Telegram")
 					break
 				}
 				params.Offset = update.UpdateID + 1
@@ -71,8 +88,12 @@ func (b *Bot) poll(ctx context.Context) error {
 		if ctx.Err() != nil {
 			break
 		}
-		mark()
-		if err != nil {
+		// Keep the liveness watchdog ticking on network failures, but only
+		// refresh Docker health after a complete, successful ingestion cycle.
+		last.Store(time.Now().Unix())
+		if err == nil {
+			mark()
+		} else {
 			logger.Warn().Msg("Telegram polling or update persistence failed; retrying")
 			sleepCtx(ctx, 3*time.Second)
 		}
@@ -110,11 +131,8 @@ func (b *Bot) updateWorker(ctx context.Context) {
 			b.inflight.Go(func() {
 				defer b.activeUpdates.Delete(chatID)
 				defer func() { <-b.sem }()
-				b.dispatchUpdate(context.WithValue(ctx, commandIDKey{}, job.ID), update)
-				if ctx.Err() == nil {
-					if err := b.db.FinishUpdate(ctx, job.ID); err != nil && !errors.Is(err, context.Canceled) {
-						logger.Error().Err(err).Msg("finish Telegram command")
-					}
+				if err := b.processJob(ctx, job, update); err != nil && !errors.Is(err, context.Canceled) {
+					logger.Error().Err(err).Msg("process Telegram command")
 				}
 			})
 		}
@@ -152,4 +170,21 @@ func writeHeartbeat() error {
 		return err
 	}
 	return os.Rename(file.Name(), heartbeatPath)
+}
+
+func (b *Bot) processJob(ctx context.Context, job db.UpdateJob, update telego.Update) error {
+	pending, err := b.db.UpdatePending(ctx, job.ID)
+	if err != nil || !pending {
+		return err
+	}
+	run := &commandRun{id: job.ID}
+	b.dispatchUpdate(context.WithValue(ctx, commandKey{}, run), update)
+	if ctx.Err() != nil || run.saved {
+		return ctx.Err()
+	}
+	if run.retry {
+		delay := min(30*time.Second<<min(job.Attempts, 6), 30*time.Minute)
+		return b.db.RetryUpdate(ctx, job.ID, time.Now().Add(delay))
+	}
+	return b.db.FinishUpdate(ctx, job.ID)
 }

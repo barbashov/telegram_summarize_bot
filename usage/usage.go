@@ -4,7 +4,7 @@ package usage
 
 import (
 	"context"
-	"strings"
+
 	"time"
 
 	"telegram_summarize_bot/db"
@@ -88,7 +88,7 @@ func Build(ctx context.Context, src Store, model string, contextOverride int, qu
 	if contextOverride > 0 {
 		r.ContextMax = contextOverride
 	} else {
-		r.ContextMax = modelContextWindow(latestModel)
+		r.ContextMax = provider.ModelContextWindow(latestModel)
 	}
 
 	r.Quota = quota
@@ -103,30 +103,6 @@ func (r Report) hasData() bool {
 		}
 	}
 	return r.Quota.Snapshot != nil
-}
-
-// modelContextWindow returns a best-effort max context size (tokens) for known
-// model families, or 0 when unknown.
-func modelContextWindow(model string) int {
-	m := strings.ToLower(model)
-	switch {
-	case m == "gpt-6-sol":
-		return 1_050_000
-	case strings.Contains(m, "gpt-5.6"):
-		return 372000
-	case strings.Contains(m, "gpt-5"):
-		return 272000
-	case strings.Contains(m, "gpt-4o"), strings.Contains(m, "gpt-4.1"):
-		return 128000
-	case strings.Contains(m, "o1"), strings.Contains(m, "o3"):
-		return 200000
-	case strings.Contains(m, "llama-3.1"), strings.Contains(m, "llama-3.3"):
-		return 128000
-	case strings.Contains(m, "claude"):
-		return 200000
-	default:
-		return 0
-	}
 }
 
 // UseCodexContext replaces public API estimates with the account catalog size.

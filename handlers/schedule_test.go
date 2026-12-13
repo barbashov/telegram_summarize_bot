@@ -483,3 +483,35 @@ func TestRunDueSchedulesSuccessResetsFailureBackoff(t *testing.T) {
 		t.Fatal("LastDailySummary not stamped after success")
 	}
 }
+
+func TestQuietDaysAccumulateAndExpire(t *testing.T) {
+	sum := &fakeSummarizer{summary: &summarizer.StructuredSummary{TLDR: "Итог"}}
+	b, s, _ := newTestBot(t, sum)
+	defer func() { _ = s.Close() }()
+	b.cfg.DailySummaryMinMessages = 2
+	b.cfg.DailySummaryWindowHours = 72
+	ctx := t.Context()
+	now := time.Now().UTC()
+	add := func(at time.Time) {
+		if err := s.AddMessage(ctx, &db.Message{GroupID: 42, Text: "пример", Timestamp: at}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add(now.Add(-time.Hour))
+	b.runScheduledSummary(ctx, 42, now, false)
+	if sum.calls != 0 {
+		t.Fatal("quiet day sent")
+	}
+	add(now.Add(time.Hour))
+	b.runScheduledSummary(ctx, 42, now.Add(24*time.Hour), false)
+	if sum.calls != 1 || len(sum.gotMessages) != 2 {
+		t.Fatal(sum.calls, sum.gotMessages)
+	}
+	add(now.Add(25 * time.Hour))
+	for _, h := range []int{48, 72, 96} {
+		b.runScheduledSummary(ctx, 42, now.Add(time.Duration(h)*time.Hour), false)
+	}
+	if sum.calls != 2 || len(sum.gotMessages) != 1 {
+		t.Fatal(sum.calls, sum.gotMessages)
+	}
+}

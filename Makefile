@@ -4,7 +4,7 @@ build:
 	go build -o telegram_summarize_bot main.go
 
 lint:
-	docker run --rm -v $(PWD):/app -w /app golangci/golangci-lint:v2.15.0 golangci-lint run
+	docker run --rm -v $(PWD):/app -w /app golangci/golangci-lint:v2.16.0 golangci-lint run
 
 test:
 	go test ./...
@@ -18,6 +18,6 @@ vulncheck:
 
 # Static security analysis (SSRF, weak crypto, unsafe SQL, etc.).
 gosec:
-	go run github.com/securego/gosec/v2/cmd/gosec@v2.30.0 ./...
+	go run github.com/securego/gosec/v2/cmd/gosec@v2.30.0 -concurrency=2 ./...
 
 security: vulncheck gosec

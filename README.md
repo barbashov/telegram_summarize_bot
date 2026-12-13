@@ -8,7 +8,7 @@ Telegram bot that summarizes group chat messages using LLM APIs (OpenRouter, Ope
 - Summarizes messages from a configurable time window (default: last 24 hours)
 - Optional per-request override: `@bot summarize 12`
 - **Multiple LLM backends**: OpenAI-compatible Completions API (OpenRouter, LiteLLM, etc.), OpenAI Responses API, or OpenAI Codex subscription via OAuth
-- **Daily scheduled summaries** — bot automatically posts a morning digest (skipped on quiet days, see `DAILY_SUMMARY_MIN_MESSAGES`); configurable per group (`@bot schedule HH:MM`); admins can also trigger an immediate unscheduled summary with `@bot schedule now`. A failed digest (LLM outage, bot can't post) is retried every 30 minutes, at most 3 attempts per day
+- **Daily scheduled summaries** — bot automatically posts a morning digest (quiet days accumulate for up to 72 hours by default); configurable per group (`@bot schedule HH:MM`); admins can also trigger an immediate unscheduled summary with `@bot schedule now`. A failed digest (LLM outage, bot can't post) is retried every 30 minutes, at most 3 attempts per day
 - Per-group additional summary instructions, managed from admin private DMs with `/instructions`
 - Group allowlist (bot ignores non-configured groups)
 - Rate limiting (1 request per minute per group)
@@ -82,7 +82,7 @@ If OAuth requests return `The '<model>' model requires a newer version of Codex`
 
 ### Locally
 
-Use Go 1.27.4 or later and a separate bot token for a local instance when production is running.
+Use Go 1.27.5 or later and a separate bot token for a local instance when production is running.
 
 ```bash
 go mod download
@@ -95,7 +95,7 @@ go run main.go
 docker compose up -d
 ```
 
-The compose file references the pre-built image from GHCR (`ghcr.io/barbashov/telegram_summarize_bot:main`) and includes a **Watchtower** sidecar that polls for new image digests every 60 seconds. Once Watchtower is running, every push to `main` automatically triggers a restart on the server after CI publishes the image. The polling heartbeat backs the image health check. A stalled polling loop exits after three minutes so the restart policy can recover it.
+The compose file references the pre-built image from GHCR (`ghcr.io/barbashov/telegram_summarize_bot:main`) and includes a **Watchtower** sidecar that polls for new image digests every 60 seconds. Once Watchtower is running, every push to `main` automatically triggers a restart on the server after CI publishes the image. The Docker health check uses a heartbeat refreshed after successful polling and storage. The separate three-minute watchdog exits on a stalled loop. A responsive loop keeps retrying during network outages. Admins receive a recovery notice after an API outage of at least three minutes.
 
 To check Watchtower activity:
 ```bash
@@ -130,7 +130,9 @@ Shows the list of available admin private commands.
 
 Runtime health report:
 
-- Uptime
+- Uptime, last successful Telegram poll, consecutive API failures, outage duration and update storage errors since startup
+- Unfinished commands and oldest age, pending deliveries, 24-hour delivery, failure, retry and plain-text fallback counts
+- Vision cache hits and active image requests since startup
 - Telegram API, LLM, and DB latency (min / mean / p95 / max) with traffic-light indicators
 - Message and summarization counters
 - Rate-limit hit count
@@ -176,7 +178,7 @@ Any user not in `ADMIN_USER_IDS` receives setup guidance instead of admin comman
 
 ### Edited messages
 
-Unlike deletions, Telegram **does** notify bots when a message is edited (the `edited_message` update). The bot subscribes to it and, on an edit, overwrites the stored text of that message in place (matched by group + message id), using Telegram edit time and update ID so an older edit cannot overwrite a newer one. Caption edits on photos update the text too; the photo itself is left untouched. Edits never trigger commands and never insert a new row — only already-stored messages are updated.
+Unlike deletions, Telegram **does** notify bots when a message is edited (the `edited_message` update). The bot subscribes to it and, on an edit, overwrites the stored text of that message in place (matched by group + message id), using Telegram edit time and update ID so an older edit cannot overwrite a newer one. Each accepted edit replaces the attachment list and caption atomically. A replaced photo uses its new image identity. Edits never trigger commands and never insert a new row — only already-stored messages are updated.
 
 ### Pruning deleted messages (`prune-deleted` CLI)
 
@@ -201,7 +203,19 @@ The `prune-deleted` CLI command reconciles the database against a **Telegram Des
 - `--apply` writes a backup file `pruned-<group>-<unixtime>.json` with the format version, deleted messages, and their photo records. The delete transaction commits only after the backup is written.
 - The command reads `DB_PATH` from config; point it at a copy first if you want to verify before touching the live database.
 
+### Image retries
+
+Temporary vision overload and rate limits are cached for five minutes, timeouts for ten minutes and other errors for 24 hours. An available provider `Retry-After` takes precedence. Expired file handles and cancelled operations are skipped. The next request after expiry can retry the image.
+
+### Daily digests and manual summaries
+
+Scheduled digests and manual summaries track delivered messages independently. A one-hour manual summary leaves unselected older messages available for a later 24-hour request. Progress is recorded for the exact batch only after its last part arrives. Existing checkpoints are respected on upgrade.
+
+On each scheduled run the bot selects the oldest undelivered messages still in the configured window. With the default settings, six messages today and four tomorrow produce one digest tomorrow. A nonempty batch below the threshold is sent when the oldest message reaches 48 hours, before it would fall outside the 72-hour window at the next daily run. The window also applies after downtime and when enabling a schedule. Messages outside it or already deleted by retention cannot be recovered. A busy group may have more messages than fit in one batch. The remaining messages stay eligible while in the window.
+
 ### Delivery and recovery
+
+The worker takes one command per chat at a time. If SQLite cannot save a generated result, it retries the write twice before rescheduling the command with exponential backoff. Regeneration can use additional LLM calls. Up to four pending deliveries can resume concurrently. Very long responses are capped at ten Telegram messages including an explicit truncation notice when needed.
 
 Incoming updates are confirmed after their history or command is saved. Queued commands and pending summary parts are kept for up to 48 hours. Temporary delivery failures retry from the first unconfirmed part, including after a restart. Formatting errors retry that part as plain text. A lost Telegram response can lead to a duplicate of the unconfirmed part. Daily deliveries retry up to three times within their UTC day.
 
@@ -221,7 +235,7 @@ Commands are triggered by mentioning the bot in a group message:
 | `@bot schedule on` | Enable daily summary at the default time (admins only) |
 | `@bot schedule off` | Disable daily summary (admins only) |
 | `@bot schedule HH:MM` | Enable daily summary at the given UTC time, e.g. `08:00` (admins only). If the bot was down (or a tick was missed) at that moment, the digest is caught up later the same day. If the run fails (LLM error, bot has no rights to post), it is retried every 30 minutes, up to 3 attempts; after that the day is skipped. |
-| `@bot schedule now` | Trigger an unscheduled summary immediately (admins only). Does not affect the daily digest — the scheduled run still fires at its usual time. |
+| `@bot schedule now` | Trigger an independent summary of the last 24 hours immediately (admins only). Does not affect the daily digest — the scheduled run still fires at its usual time. |
 | `@bot help` | Show available commands |
 
 ## Configuration
@@ -247,7 +261,8 @@ All configuration is via environment variables (`.env` file):
 | `TOPIC_MAX` | `5` | Max number of topics in a summary |
 | `RATE_LIMIT_SEC` | `60` | Cooldown between summarize calls per group (seconds) |
 | `DAILY_SUMMARY_HOUR` | `7` | Default UTC hour for daily scheduled summaries (0–23) |
-| `DAILY_SUMMARY_MIN_MESSAGES` | `10` | Minimum messages in the last 24h for the daily scheduled digest to run; below it the day is skipped silently (a digest would be longer than the chat itself). `@bot schedule now` ignores this threshold. |
+| `DAILY_SUMMARY_MIN_MESSAGES` | `10` | Target number of pending messages, capped by `MAX_MESSAGES`. `@bot schedule now` ignores the threshold. |
+| `DAILY_SUMMARY_WINDOW_HOURS` | `72` | Maximum scheduled lookback in hours, clamped to 24–168. Set 24 to skip quiet days without accumulation. Keep retention at least as long as this window. |
 | `REPLY_THREADS` | `true` | Follow reply relationships: show ancestry context in 24h summaries and walk the reply chain for `@bot` replies (`true`/`false`) |
 | `REPLY_THREAD_CONTEXT_DEPTH` | `3` | How many ancestor levels appear in the reply breadcrumb inside 24h-summary prompts |
 | `REPLY_CHAIN_MAX_DEPTH` | `25` | Max messages walked up a reply chain when summarizing a replied-to thread (hard ceiling 25) |
@@ -261,10 +276,11 @@ All configuration is via environment variables (`.env` file):
 | `IMAGE_CACHE_DAYS` | `90` | Retention for cached image descriptions; decoupled from `RETENTION_DAYS` because the same image often resurfaces months later |
 | `IMAGE_MAX_BYTES` | `5000000` | Per-image size cap; larger uploads are skipped |
 | `IMAGE_DESCRIBE_CONCURRENCY` | `4` | Max parallel vision calls per summarize run |
+| `IMAGE_GLOBAL_CONCURRENCY` | `8` | Shared limit for concurrent image downloads and recognition across summaries and replies. Matching in-flight requests share one result. |
 | `IMAGE_DESCRIBE_TIMEOUT_SEC` | `60` | Per-image vision call timeout (seconds) |
 | `LLM_HTTP_TIMEOUT_SEC` | `180` | HTTP client timeout for all LLM requests (cluster, summary, vision) |
 | `CODEX_QUOTA_TTL_SEC` | `900` | How long a cached Codex quota snapshot is considered fresh before `/usage` attempts a live refresh (OAuth mode) |
-| `MODEL_CONTEXT_TOKENS` | *(auto)* | Override for the context-window size used in the `/usage` context-utilization line; `0` uses provider or known model metadata |
+| `MODEL_CONTEXT_TOKENS` | *(auto)* | Context window for summary batch planning and `/usage`. Known model sizes are used for planning if unset. Unknown models keep the message limit alone. The prompt estimate uses one unit per Unicode character plus output and formatting reserves. Oversized single inputs return an error. |
 | `ALL_PROXY` / `HTTPS_PROXY` | *(unset)* | Proxy URL for Telegram + LLM traffic (`socks5://host:port`, `http://host:port`) |
 
 > **Migration note:** `OPENROUTER_API_KEY` and `OPENROUTER_URL` still work but are deprecated. Use `LLM_TOKEN` and `LLM_ENDPOINT` instead.

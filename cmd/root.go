@@ -104,7 +104,7 @@ func runBot(ctx context.Context, cfg *config.Config) error {
 	}
 
 	sum := summarizer.New(llmClient, cfg.Model, m, cfg.ReplyThreads).
-		WithReplyThreadDepth(cfg.ReplyThreadContextDepth)
+		WithReplyThreadDepth(cfg.ReplyThreadContextDepth).WithContextWindow(cfg.ModelContextTokens)
 
 	initCtx, initCancel := context.WithTimeout(ctx, 10*time.Second)
 	tgBot, err := handlers.NewBot(initCtx, cfg, database, sum, m, llmClient)
@@ -117,7 +117,7 @@ func runBot(ctx context.Context, cfg *config.Config) error {
 	// known to support multimodal input, gated by VISION_ENABLED. The Bot
 	// implements summarizer.PhotoFetcher via its FetchImage method.
 	if visionOn, visionModel := resolveVision(cfg, llmClient); visionOn {
-		describer := summarizer.NewCachedDescriber(database, llmClient, tgBot, visionModel, cfg.ImageDescribeTimeout(), cfg.VisionSteeringEnabled)
+		describer := summarizer.NewCachedDescriber(database, llmClient, tgBot, visionModel, cfg.ImageDescribeTimeout(), cfg.VisionSteeringEnabled).WithConcurrency(cfg.ImageGlobalConcurrency)
 		sum.WithImageDescriber(database, describer, cfg.ImageDescribeConcurrency)
 		logger.Info().Str("vision_model", visionModel).Msg("Image recognition enabled")
 	} else {

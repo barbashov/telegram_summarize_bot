@@ -200,7 +200,7 @@ func (b *Bot) releaseScheduledRun(groupID int64) {
 	b.schedMu.Unlock()
 }
 
-// runScheduledSummary produces the 24h digest for one group. manual marks an
+// runScheduledSummary produces the accumulated digest for one group. manual marks an
 // admin-triggered "schedule now" run: it skips the daily checkpoint so the
 // regular scheduled run still fires that day.
 func (b *Bot) runScheduledSummary(ctx context.Context, groupID int64, now time.Time, manual bool) {
@@ -209,6 +209,7 @@ func (b *Bot) runScheduledSummary(ctx context.Context, groupID int64, now time.T
 	// keep receiving daily digests.
 	allowed, err := b.db.IsGroupAllowed(ctx, groupID)
 	if err != nil {
+		retryCommand(ctx)
 		logger.Error().Err(err).Int64("group_id", groupID).Msg("scheduled summary: allowlist check failed")
 		return
 	}
@@ -230,17 +231,21 @@ func (b *Bot) runScheduledSummary(ctx context.Context, groupID int64, now time.T
 			return
 		}
 	}
-	since := now.UTC().Add(-24 * time.Hour)
-	messages, err := b.db.GetMessages(ctx, groupID, since, b.cfg.MaxMessages)
+	window := max(24, b.cfg.DailySummaryWindowHours)
+	var messages []db.Message
+	if manual {
+		messages, err = b.db.GetMessages(ctx, groupID, now.UTC().Add(-24*time.Hour), b.cfg.MaxMessages)
+	} else {
+		messages, err = b.db.GetDailyBatch(ctx, groupID, now.Add(-time.Duration(window)*time.Hour), now, b.cfg.MaxMessages+1)
+	}
 	if err != nil {
+		retryCommand(ctx)
 		logger.Error().Err(err).Int64("group_id", groupID).Msg("scheduled summary: failed to get messages")
 		return
 	}
-	// Below the threshold a digest would be longer than the chat itself, so
-	// the scheduled run skips the day (and stamps it, so the digest doesn't
-	// fire later once a few more messages trickle in). A manual
-	// "schedule now" is an explicit request and ignores the threshold.
-	if len(messages) == 0 || (!manual && len(messages) < b.cfg.DailySummaryMinMessages) {
+	// Flush on the last daily tick before the oldest item ages out.
+	expiring := window > 24 && len(messages) > 0 && !messages[0].Timestamp.After(now.Add(-time.Duration(window-24)*time.Hour))
+	if len(messages) == 0 || (!manual && !expiring && len(messages) < min(b.cfg.DailySummaryMinMessages, b.cfg.MaxMessages)) {
 		logger.Info().Int64("group_id", groupID).Int("count", len(messages)).
 			Int("min", b.cfg.DailySummaryMinMessages).Msg("scheduled summary: too few messages, skipping")
 		if !manual {
@@ -251,6 +256,10 @@ func (b *Bot) runScheduledSummary(ctx context.Context, groupID int64, now time.T
 		return
 	}
 
+	truncated := len(messages) > b.cfg.MaxMessages
+	if truncated {
+		messages = messages[:b.cfg.MaxMessages]
+	}
 	logger.Info().Int64("group_id", groupID).Int("count", len(messages)).Msg("running scheduled summary")
 
 	statusMsgID := b.sendMessage(ctx, groupID, "Готовлю утреннюю сводку...")
@@ -272,13 +281,27 @@ func (b *Bot) runScheduledSummary(ctx context.Context, groupID int64, now time.T
 	}
 
 	preamble := "🌅 **Утренняя #сводка за последние 24 часа:**"
+	if summary != nil && summary.Covered > 0 && summary.Covered < len(messages) {
+		messages = messages[:summary.Covered]
+		truncated = true
+	}
+	var ids []int64
+	if !manual {
+		ids = batchIDs(messages)
+		if messages[0].Timestamp.Before(now.Add(-24 * time.Hour)) {
+			preamble = fmt.Sprintf("🌅 **Утренняя #сводка с %s UTC:**", messages[0].Timestamp.UTC().Format("02.01 15:04"))
+		}
+	}
 	raw := preamble + "\n\n" + summarizer.FormatTelegramSummary(summary, groupID)
 
+	if truncated {
+		raw += "\n\n⚠️ В сводку вошла только часть сообщений."
+	}
 	daily := now.UTC().Format(time.DateOnly)
 	if manual {
 		key = deliveryKey(ctx, groupID, statusMsgID)
 		daily = ""
 	}
 	b.deliver(ctx, db.Delivery{Key: key, ChatID: groupID, StatusID: statusMsgID,
-		Group: true, Daily: daily, Checkpoint: now}, raw)
+		Group: true, MessageIDs: ids, Daily: daily, Checkpoint: now}, raw)
 }

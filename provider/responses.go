@@ -69,7 +69,11 @@ func (c *responsesClient) Complete(ctx context.Context, req CompletionRequest) (
 	return c.complete(ctx, req, token, accountID)
 }
 
-func (c *responsesClient) complete(ctx context.Context, req CompletionRequest, token, accountID string) (CompletionResponse, error) {
+func (c *responsesClient) complete(ctx context.Context, req CompletionRequest, token, accountID string) (result CompletionResponse, err error) {
+	start := time.Now()
+	defer func() {
+		logger.Debug().Str("operation", req.Operation).Dur("elapsed", time.Since(start)).Int("tokens", result.Usage.TotalTokens).Int("cached_tokens", result.Usage.CachedInputTokens).Bool("success", err == nil).Msg("Responses request completed")
+	}()
 	// Separate system message as instructions, rest as input
 	var instructions string
 	var inputItems []responses.ResponseInputItemUnionParam
@@ -143,7 +147,7 @@ func (c *responsesClient) completeStreaming(ctx context.Context, params response
 	var accumulated strings.Builder
 	for stream.Next() {
 		event := stream.Current()
-		logger.Debug().Str("event_type", event.Type).Msg("streaming event")
+
 		switch event.Type {
 		case "response.output_text.delta":
 			delta := event.AsResponseOutputTextDelta()
@@ -243,6 +247,7 @@ func wrapResponsesError(err error) error {
 
 		return &APIError{
 			HTTPStatusCode: apiErr.StatusCode,
+			RetryAfter:     retryAfter(apiErr.Response),
 			Message:        "Responses API request rejected",
 		}
 	}

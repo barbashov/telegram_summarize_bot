@@ -58,7 +58,7 @@ In-memory (not persisted to DB). Keyed by group ID (one summarize per group per 
   - Shared reports rendered in Telegram (the `usage.Build()` `/usage` report) stay **Russian** even when printed by the `usage` CLI command — the same bytes appear in the Telegram admin report.
 - **Tests are split per source file** — e.g. `help.go` → `help_test.go`, not one big test file per package.
 - **Lint runs in Docker** via `make lint` (golangci-lint, which already includes `govet`). Don't run `go vet` separately or assume a local `golangci-lint` binary exists.
-- Go `1.27.4+`; module path is `telegram_summarize_bot` (no `go.mod` replace tricks — internal imports use that prefix).
+- Go `1.27.5+`; module path is `telegram_summarize_bot` (no `go.mod` replace tricks — internal imports use that prefix).
 
 ## Agent Workflow Rule
 

@@ -2,7 +2,10 @@ package admin
 
 import (
 	"context"
+	"fmt"
 	"strings"
+	"time"
+	"unicode/utf16"
 
 	"telegram_summarize_bot/logger"
 	"telegram_summarize_bot/metrics"
@@ -27,8 +30,28 @@ func (a *Admin) handleStatus(ctx context.Context, chatID int64) {
 			telego.InlineKeyboardButton{Text: "db_get", CallbackData: "lat:db_get"},
 		),
 	)
+	report := a.metrics.Polling().Report(time.Now())
+	if q, e := a.db.QueueStats(ctx); e == nil {
+		report += fmt.Sprintf("\n\n📬 Незавершённых команд: %d, самая старая: %d с\nСводок к доставке: %d\nЗа сутки доставлено: %d, ошибок: %d\nПовторов доставки: %d, без форматирования: %d", q.Commands, q.OldestSeconds, q.Deliveries, q.Delivered, q.Failed, q.Retries, q.Fallbacks)
+	} else {
+		logger.Warn().Err(e).Msg("read queue metrics")
+	}
+	if stats, ok := a.summarizer.(interface{ VisionStats() (int64, int64, int) }); ok {
+		hits, misses, active := stats.VisionStats()
+		if hits+misses > 0 {
+			report += fmt.Sprintf("\nИзображения с запуска: из кеша %d из %d, в работе %d", hits, hits+misses, active)
+		}
+	}
+	report += "\n\n" + a.metrics.FormatStatusReport(a.cfg.Model)
+	if units := utf16.Encode([]rune(report)); len(units) > 4096 {
+		end := 4095
+		if units[end-1] >= 0xD800 && units[end-1] <= 0xDBFF {
+			end--
+		}
+		report = string(utf16.Decode(units[:end])) + "…"
+	}
 	_, err := a.telegram.SendMessage(ctx,
-		tu.Message(tu.ID(chatID), a.metrics.FormatStatusReport(a.cfg.Model)).
+		tu.Message(tu.ID(chatID), report).
 			WithReplyMarkup(keyboard),
 	)
 	if err != nil {

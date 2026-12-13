@@ -74,57 +74,12 @@ func TestEditWithRetryNoFallbackSend(t *testing.T) {
 	}
 }
 
-func TestEditFormattedWithRetryNoFallbackSend(t *testing.T) {
-	tg := &editTrackingTelegram{
-		editErr: fmt.Errorf("timeout"),
-	}
-	b := &Bot{telegram: tg, metrics: newTestMetrics()}
-
-	b.editFormattedWithRetry(context.Background(), 1, 1, "hello")
-
-	if tg.editCalls != editRetries {
-		t.Fatalf("expected %d edit calls, got %d", editRetries, tg.editCalls)
-	}
-	if len(tg.sentTexts) != 0 {
-		t.Fatalf("expected no send fallback, got %d sends", len(tg.sentTexts))
-	}
-}
-
 func TestEditWithRetryZeroIDFallsBackToSend(t *testing.T) {
 	tg := &editTrackingTelegram{}
 	b := &Bot{telegram: tg, metrics: newTestMetrics()}
 
 	b.editWithRetry(context.Background(), 1, 0, "hello")
 
-	if tg.editCalls != 0 {
-		t.Fatalf("expected no edit calls for zero msgID, got %d", tg.editCalls)
-	}
-	if len(tg.sentTexts) != 1 || tg.sentTexts[0] != "hello" {
-		t.Fatalf("expected fallback send of %q, got %v", "hello", tg.sentTexts)
-	}
-}
-
-func TestEditFormattedWithRetryZeroIDFallsBackToSend(t *testing.T) {
-	tg := &editTrackingTelegram{}
-	b := &Bot{telegram: tg, metrics: newTestMetrics()}
-
-	b.editFormattedWithRetry(context.Background(), 1, 0, "hello")
-
-	if tg.editCalls != 0 {
-		t.Fatalf("expected no edit calls for zero msgID, got %d", tg.editCalls)
-	}
-	if len(tg.sentTexts) != 1 || tg.sentTexts[0] != "hello" {
-		t.Fatalf("expected fallback send of %q, got %v", "hello", tg.sentTexts)
-	}
-}
-
-func TestEditFormattedFinalZeroIDFallsBackToSend(t *testing.T) {
-	tg := &editTrackingTelegram{}
-	b := &Bot{telegram: tg, metrics: newTestMetrics()}
-
-	if err := b.editFormattedFinal(context.Background(), 1, 0, "hello"); err != nil {
-		t.Fatalf("expected nil error on fallback send, got %v", err)
-	}
 	if tg.editCalls != 0 {
 		t.Fatalf("expected no edit calls for zero msgID, got %d", tg.editCalls)
 	}

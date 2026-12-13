@@ -114,46 +114,6 @@ func (b *Bot) editFormatted(ctx context.Context, chatID, messageID int64, text s
 	return err
 }
 
-func (b *Bot) editFormattedWithRetry(ctx context.Context, chatID, msgID int64, text string) {
-	// See editWithRetry: a zero msgID can never be edited; send instead.
-	if msgID == 0 {
-		b.sendFormatted(ctx, chatID, text)
-		return
-	}
-	for range editRetries {
-		if err := b.editFormatted(ctx, chatID, msgID, text); err == nil {
-			return
-		}
-		if !sleepCtx(ctx, editRetryDelay) {
-			return
-		}
-	}
-}
-
-// editFormattedFinal is like editFormattedWithRetry but returns the last error
-// so the caller can decide whether the delivery succeeded.
-func (b *Bot) editFormattedFinal(ctx context.Context, chatID, msgID int64, text string) error {
-	// A zero msgID means the status message was never sent; editing it can never
-	// succeed and would silently drop the (already paid-for) summary. Send a new
-	// message instead — and propagate its error, so a Telegram outage doesn't
-	// report success and let the caller commit a checkpoint for a summary that
-	// never reached the chat.
-	if msgID == 0 {
-		return b.sendFormattedFinal(ctx, chatID, text)
-	}
-	var lastErr error
-	for range editRetries {
-		if lastErr = b.editFormatted(ctx, chatID, msgID, text); lastErr == nil {
-			return nil
-		}
-		if !sleepCtx(ctx, editRetryDelay) {
-			// lastErr is non-nil here: the lastErr == nil case returned above.
-			return lastErr
-		}
-	}
-	return lastErr
-}
-
 // sleepCtx waits for d to elapse or ctx to be cancelled. Returns true on
 // timer completion, false on cancellation.
 func sleepCtx(ctx context.Context, d time.Duration) bool {

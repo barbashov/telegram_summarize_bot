@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -73,16 +75,25 @@ type describerDB interface {
 	TouchImageDescription(ctx context.Context, fileUniqueID string) error
 }
 
+type visionFlight struct {
+	done chan struct{}
+	text string
+	err  error
+}
+
 // CachedDescriber is the production ImageDescriber. It looks up cached
 // descriptions in DB, falls back to a vision-model call on miss, and stores
 // the result (or a negative-cache entry on error).
 type CachedDescriber struct {
-	db          describerDB
-	client      provider.LLMClient
-	fetcher     PhotoFetcher
-	model       string
-	timeout     time.Duration
-	systemPromp string
+	flights      sync.Map
+	slots        chan struct{}
+	hits, misses atomic.Int64
+	db           describerDB
+	client       provider.LLMClient
+	fetcher      PhotoFetcher
+	model        string
+	timeout      time.Duration
+	systemPromp  string
 	// steerEnabled gates user-steered vision calls; when off, a steering prompt
 	// is ignored for the image and the standard cached description is returned.
 	steerEnabled bool
@@ -97,6 +108,7 @@ func NewCachedDescriber(database describerDB, client provider.LLMClient, fetcher
 	}
 	return &CachedDescriber{
 		db:           database,
+		slots:        make(chan struct{}, 8),
 		client:       client,
 		fetcher:      fetcher,
 		model:        model,
@@ -113,8 +125,7 @@ func NewCachedDescriber(database describerDB, client provider.LLMClient, fetcher
 //
 // Errors from the fetcher and the vision call are converted to negative-cache
 // entries (with the file-expired case skipping the negative cache so a fresh
-// re-upload can recover). The caller never receives a hard error — vision is
-// best-effort.
+// re-upload can recover). A caller waiting for a shared request can cancel independently.
 func (d *CachedDescriber) Describe(ctx context.Context, photo db.PhotoRecord, steering string) (string, error) {
 	if photo.FileUniqueID == "" {
 		return "", nil
@@ -131,19 +142,61 @@ func (d *CachedDescriber) Describe(ctx context.Context, photo db.PhotoRecord, st
 		cacheKey = photo.FileUniqueID + "#" + steeringHash(steering)
 	}
 
+	flight := &visionFlight{done: make(chan struct{})}
+	if existing, busy := d.flights.LoadOrStore(cacheKey, flight); busy {
+		other := existing.(*visionFlight)
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-other.done:
+			return other.text, other.err
+		}
+	}
+	defer d.flights.Delete(cacheKey)
+	defer close(flight.done)
+	flight.text, flight.err = d.describe(ctx, photo, cacheKey, steering, steered)
+	return flight.text, flight.err
+}
+
+// WithConcurrency sets the shared limit before the first call.
+func (d *CachedDescriber) WithConcurrency(n int) *CachedDescriber {
+	if n > 0 {
+		d.slots = make(chan struct{}, n)
+	}
+	return d
+}
+
+func (d *CachedDescriber) Stats() (hits, misses int64, active int) {
+	return d.hits.Load(), d.misses.Load(), len(d.slots)
+}
+
+func (d *CachedDescriber) describe(ctx context.Context, photo db.PhotoRecord, cacheKey, steering string, steered bool) (string, error) {
 	cached, err := d.db.GetImageDescription(ctx, cacheKey)
 	if err != nil {
 		logger.Warn().Err(err).Str("cache_key", cacheKey).Msg("image cache lookup failed; proceeding without cache")
 	} else if cached != nil && cached.Model == d.model {
 		if cached.Error == "" {
+			d.hits.Add(1)
 			_ = d.db.TouchImageDescription(ctx, cacheKey)
 			return cached.Description, nil
 		}
-		if time.Since(cached.CreatedAt) < negativeCacheTTL {
+		until := time.Unix(cached.RetryAt, 0)
+		if cached.RetryAt == 0 {
+			until = cached.CreatedAt.Add(visionRetryDelay(errors.New(cached.Error)))
+		}
+		if time.Now().Before(until) {
+			d.hits.Add(1)
 			return "", nil
 		}
 	}
 
+	select {
+	case d.slots <- struct{}{}:
+		defer func() { <-d.slots }()
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+	d.misses.Add(1)
 	bytes, mime, err := d.fetcher.FetchImage(ctx, photo.FileID)
 	if err != nil {
 		if errors.Is(err, ErrFileExpired) {
@@ -151,7 +204,7 @@ func (d *CachedDescriber) Describe(ctx context.Context, photo db.PhotoRecord, st
 			return "", nil
 		}
 		logger.Warn().Err(err).Str("file_unique_id", photo.FileUniqueID).Msg("image fetch failed; negative-caching")
-		d.storeNegative(ctx, cacheKey, err.Error())
+		d.storeNegative(ctx, cacheKey, err)
 		return "", nil
 	}
 
@@ -183,13 +236,13 @@ func (d *CachedDescriber) Describe(ctx context.Context, photo db.PhotoRecord, st
 	})
 	if err != nil {
 		logger.Warn().Err(err).Str("cache_key", cacheKey).Msg("vision call failed")
-		d.storeNegative(ctx, cacheKey, err.Error())
+		d.storeNegative(ctx, cacheKey, err)
 		return "", nil
 	}
 
 	desc := truncateRunes(strings.TrimSpace(resp.Content), maxDescriptionRunes)
 	if desc == "" {
-		d.storeNegative(ctx, cacheKey, "empty description")
+		d.storeNegative(ctx, cacheKey, errors.New("empty description"))
 		return "", nil
 	}
 
@@ -214,7 +267,10 @@ func steeringHash(steering string) string {
 	return hex.EncodeToString(sum[:])[:8]
 }
 
-func (d *CachedDescriber) storeNegative(ctx context.Context, fileUniqueID, errMsg string) {
+func (d *CachedDescriber) storeNegative(ctx context.Context, fileUniqueID string, cause error) {
+	if ctx.Err() != nil || errors.Is(cause, context.Canceled) {
+		return
+	}
 	now := time.Now()
 	if err := d.db.PutImageDescription(ctx, db.ImageDescription{
 		FileUniqueID: fileUniqueID,
@@ -222,7 +278,7 @@ func (d *CachedDescriber) storeNegative(ctx context.Context, fileUniqueID, errMs
 		Model:        d.model,
 		CreatedAt:    now,
 		LastUsedAt:   now,
-		Error:        errMsg,
+		Error:        cause.Error(), RetryAt: now.Add(visionRetryDelay(cause)).Unix(),
 	}); err != nil {
 		logger.Warn().Err(err).Str("file_unique_id", fileUniqueID).Msg("failed to write negative cache")
 	}
@@ -237,4 +293,28 @@ func truncateRunes(s string, maxRunes int) string {
 		runes = runes[:maxRunes]
 	}
 	return strings.TrimRight(string(runes), " \t\n") + "…"
+}
+
+func visionRetryDelay(err error) time.Duration {
+	var api *provider.APIError
+	if errors.As(err, &api) {
+		if api.RetryAfter > 0 {
+			return api.RetryAfter
+		}
+		if api.HTTPStatusCode == 408 || api.HTTPStatusCode == 504 {
+			return 10 * time.Minute
+		}
+		if api.HTTPStatusCode == 429 || api.HTTPStatusCode >= 500 {
+			return 5 * time.Minute
+		}
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case errors.Is(err, context.DeadlineExceeded), strings.Contains(msg, "timeout"), strings.Contains(msg, "deadline exceeded"):
+		return 10 * time.Minute
+	case strings.Contains(msg, "overload"), strings.Contains(msg, "rate limit"), strings.Contains(msg, "http 429"), strings.Contains(msg, "http 5"), strings.Contains(msg, "empty description"):
+		return 5 * time.Minute
+	default:
+		return negativeCacheTTL
+	}
 }

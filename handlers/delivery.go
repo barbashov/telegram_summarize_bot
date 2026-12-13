@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/barbashov/telegramify-markdown-go"
@@ -14,27 +15,75 @@ import (
 	"telegram_summarize_bot/logger"
 )
 
-type commandIDKey struct{}
+type commandKey struct{}
+
+// A queued command runs synchronously. SaveDelivery completes its job in
+// the same transaction, whereas a storage failure must leave it retryable.
+type commandRun struct {
+	id           int64
+	saved, retry bool
+}
+
+func currentCommand(ctx context.Context) *commandRun {
+	run, _ := ctx.Value(commandKey{}).(*commandRun)
+	return run
+}
+
+func retryCommand(ctx context.Context) {
+	if run := currentCommand(ctx); run != nil {
+		run.retry = true
+	}
+}
 
 func deliveryKey(ctx context.Context, chatID, statusID int64) string {
-	if id, ok := ctx.Value(commandIDKey{}).(int64); ok {
-		return fmt.Sprintf("update:%d", id)
+	if run := currentCommand(ctx); run != nil {
+		return fmt.Sprintf("update:%d", run.id)
 	}
 	return fmt.Sprintf("reply:%d:%d", chatID, statusID)
 }
 
-func (b *Bot) DeliverSummary(ctx context.Context, chatID, statusID int64, markdown string) {
-	b.deliver(ctx, db.Delivery{Key: deliveryKey(ctx, chatID, statusID), ChatID: chatID, StatusID: statusID}, markdown)
+func (b *Bot) DeliverSummary(ctx context.Context, chatID, statusID int64, markdown string) bool {
+	return b.deliver(ctx, db.Delivery{Key: deliveryKey(ctx, chatID, statusID), ChatID: chatID, StatusID: statusID}, markdown)
 }
 
 func (b *Bot) deliver(ctx context.Context, delivery db.Delivery, markdown string) bool {
-	delivery.UpdateID, _ = ctx.Value(commandIDKey{}).(int64)
+	run := currentCommand(ctx)
+	if run != nil {
+		delivery.UpdateID = run.id
+	}
 	for _, chunk := range telegramify.RenderChunks(markdown, telegramMessageLimit) {
 		delivery.Parts = append(delivery.Parts, db.DeliveryPart{Markdown: chunk.MarkdownV2, Text: chunk.Text})
 	}
-	if err := b.db.SaveDelivery(ctx, delivery); err != nil {
+	const maxParts = 10
+	if len(delivery.Parts) > maxParts {
+		const note = "⚠️ Сводка слишком длинная, показаны первые 9 частей"
+		delivery.Parts = append(delivery.Parts[:maxParts-1], db.DeliveryPart{Markdown: note, Text: note})
+	}
+	for attempt := 0; ; attempt++ {
+		err := b.db.SaveDelivery(ctx, delivery)
+		if err == nil {
+			break
+		}
+		if ctx.Err() != nil {
+			return false
+		}
+		if attempt < 2 && sleepCtx(ctx, time.Duration(attempt+1)*time.Second) {
+			continue
+		}
 		logger.Error().Err(err).Msg("failed to persist summary")
+		retryCommand(ctx)
+		if delivery.Daily != "" {
+			if e := b.db.SetDailyRun(ctx, delivery.ChatID, delivery.Checkpoint, "retry"); e != nil {
+				logger.Error().Err(e).Msg("save daily retry")
+			}
+		}
+		if delivery.StatusID != 0 {
+			_ = b.editMessage(ctx, delivery.ChatID, delivery.StatusID, "Не удалось сохранить сводку. Повторю попытку позже.")
+		}
 		return false
+	}
+	if run != nil {
+		run.saved = true
 	}
 	return b.resumeDelivery(ctx, delivery.Key)
 }
@@ -82,6 +131,7 @@ func (b *Bot) resumeDelivery(ctx context.Context, key string) bool {
 				}
 				return false
 			}
+			_ = b.db.InsertBotEvent(ctx, "delivery_retry", time.Now(), 0)
 			if err := b.db.DelayDelivery(ctx, key, time.Now().Add(delay)); err != nil {
 				logger.Error().Err(err).Msg("reschedule summary delivery")
 			}
@@ -108,6 +158,7 @@ func (b *Bot) sendDeliveryPart(ctx context.Context, d *db.Delivery) error {
 			return err
 		}
 		if part.Text != "" && strings.Contains(apiErr.Description, "parse entities") {
+			_ = b.db.InsertBotEvent(ctx, "delivery_plain", time.Now(), 0)
 			err := b.editMessage(ctx, d.ChatID, d.StatusID, part.Text)
 			if errors.As(err, &apiErr) && strings.Contains(apiErr.Description, "message is not modified") {
 				return nil
@@ -118,6 +169,7 @@ func (b *Bot) sendDeliveryPart(ctx context.Context, d *db.Delivery) error {
 	err := b.sendFormattedFinal(ctx, d.ChatID, part.Markdown)
 	var apiErr *telegoapi.Error
 	if part.Text != "" && errors.As(err, &apiErr) && apiErr.ErrorCode == 400 && strings.Contains(apiErr.Description, "parse entities") {
+		_ = b.db.InsertBotEvent(ctx, "delivery_plain", time.Now(), 0)
 		_, err = b.telegram.SendMessage(ctx, tu.Message(tu.ID(d.ChatID), part.Text))
 	}
 	return err
@@ -132,9 +184,18 @@ func (b *Bot) deliveryWorker(ctx context.Context) {
 		if err != nil {
 			logger.Error().Err(err).Msg("load due summary deliveries")
 		}
+		var wg sync.WaitGroup
+		slots := make(chan struct{}, 4)
 		for _, key := range keys {
-			b.resumeDelivery(ctx, key)
+			select {
+			case slots <- struct{}{}:
+				wg.Go(func() { defer func() { <-slots }(); b.resumeDelivery(ctx, key) })
+			case <-ctx.Done():
+				wg.Wait()
+				return
+			}
 		}
+		wg.Wait()
 		sleepCtx(ctx, 3*time.Second)
 	}
 }

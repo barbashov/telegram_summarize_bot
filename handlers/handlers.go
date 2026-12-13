@@ -192,11 +192,6 @@ func (b *Bot) EditWithRetry(ctx context.Context, chatID, msgID int64, text strin
 	b.editWithRetry(ctx, chatID, msgID, text)
 }
 
-// EditFormattedWithRetry tries to edit a MarkdownV2 message, retrying on failure.
-func (b *Bot) EditFormattedWithRetry(ctx context.Context, chatID, msgID int64, text string) {
-	b.editFormattedWithRetry(ctx, chatID, msgID, text)
-}
-
 // TelegramClient returns the underlying Telegram client for direct API calls.
 func (b *Bot) TelegramClient() telegramClient {
 	return b.telegram

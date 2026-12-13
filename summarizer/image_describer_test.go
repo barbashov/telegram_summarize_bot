@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -301,5 +302,41 @@ func TestTruncateRunes(t *testing.T) {
 	long := "абвгдежзий"
 	if got := truncateRunes(long, 3); got != "абв…" {
 		t.Errorf("got %q, want 'абв…'", got)
+	}
+}
+
+func TestVisionRetryDelay(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want time.Duration
+	}{
+		{context.DeadlineExceeded, 10 * time.Minute},
+		{errors.New("servers overloaded"), 5 * time.Minute},
+		{&provider.APIError{HTTPStatusCode: 429, RetryAfter: 90 * time.Second}, 90 * time.Second},
+		{&provider.APIError{HTTPStatusCode: 503}, 5 * time.Minute},
+		{&provider.APIError{HTTPStatusCode: 400}, 24 * time.Hour},
+	} {
+		if got := visionRetryDelay(tc.err); got != tc.want {
+			t.Errorf("%v: %s", tc.err, got)
+		}
+	}
+}
+
+func TestSharedVisionWork(t *testing.T) {
+	cache := newStubDB()
+	llm := &stubLLM{resp: provider.CompletionResponse{Content: "описание"}}
+	d := NewCachedDescriber(cache, llm, &stubFetcher{}, "model", time.Second, false).WithConcurrency(1)
+	var wg sync.WaitGroup
+	for range 20 {
+		wg.Go(func() {
+			text, err := d.Describe(t.Context(), db.PhotoRecord{FileUniqueID: "same"}, "")
+			if err != nil || text != "описание" {
+				t.Errorf("%q %v", text, err)
+			}
+		})
+	}
+	wg.Wait()
+	if llm.calls != 1 {
+		t.Fatal(llm.calls)
 	}
 }

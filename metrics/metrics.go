@@ -121,6 +121,7 @@ type MetricsSnapshot struct {
 // Latency stats are written directly to DB; reads come from a periodically refreshed cache.
 type Metrics struct {
 	StartTime time.Time
+	poll      Polling
 
 	TelegramSend LatencyStat
 	TelegramEdit LatencyStat

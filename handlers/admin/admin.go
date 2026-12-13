@@ -21,7 +21,7 @@ type Deps interface {
 	SendFormatted(ctx context.Context, chatID int64, text string)
 	EditMessage(ctx context.Context, chatID, messageID int64, text string) error
 	EditWithRetry(ctx context.Context, chatID, msgID int64, text string)
-	EditFormattedWithRetry(ctx context.Context, chatID, msgID int64, text string)
+	DeliverSummary(ctx context.Context, chatID, msgID int64, markdown string) bool
 }
 
 // SummaryService abstracts the summarizer for URL summarization.
@@ -29,12 +29,11 @@ type SummaryService interface {
 	SummarizeURL(ctx context.Context, pageURL string, content string, instructions string) (string, error)
 }
 
-// RateLimiterIface abstracts the rate limiter. Allow returns the grant
-// timestamp for a paired Release; admin callers don't release (the entry just
-// expires), so they discard it.
+// RateLimiterIface releases a grant if a generated result could not be delivered.
 type RateLimiterIface interface {
 	Allow(groupID int64) (bool, time.Time)
 	RemainingTime(groupID int64) time.Duration
+	Release(groupID int64, grant time.Time)
 }
 
 // TelegramSender is a subset of the Telegram client needed for direct API calls.

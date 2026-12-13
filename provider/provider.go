@@ -117,6 +117,7 @@ type Recorder interface {
 
 // APIError represents an LLM API error with HTTP status code.
 type APIError struct {
+	RetryAfter     time.Duration
 	HTTPStatusCode int
 	Message        string
 }
@@ -304,4 +305,18 @@ func firstHeader(h http.Header, keys ...string) string {
 		}
 	}
 	return ""
+}
+
+func retryAfter(resp *http.Response) time.Duration {
+	if resp == nil {
+		return 0
+	}
+	value := resp.Header.Get("Retry-After")
+	if seconds, err := strconv.ParseInt(value, 10, 32); err == nil && seconds > 0 {
+		return time.Duration(seconds) * time.Second
+	}
+	if at, err := http.ParseTime(value); err == nil {
+		return max(0, time.Until(at))
+	}
+	return 0
 }

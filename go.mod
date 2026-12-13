@@ -1,10 +1,10 @@
 module telegram_summarize_bot
 
-go 1.27.4
+go 1.27.5
 
 require (
 	codeberg.org/readeck/go-readability/v2 v2.1.3
-	github.com/barbashov/telegramify-markdown-go v0.2.0
+	github.com/barbashov/telegramify-markdown-go v0.2.1
 	github.com/joho/godotenv v1.5.1
 	github.com/mymmrac/telego v1.13.0
 	github.com/openai/openai-go/v3 v3.105.0
@@ -47,7 +47,7 @@ require (
 	github.com/valyala/fastjson v1.6.10 // indirect
 	github.com/yuin/goldmark v1.8.7 // indirect
 	golang.org/x/arch v0.29.0 // indirect
-	golang.org/x/net v0.63.0 // indirect
+	golang.org/x/net v0.64.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
 	modernc.org/libc v1.80.1 // indirect
 	modernc.org/mathutil v1.7.1 // indirect

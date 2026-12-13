@@ -48,6 +48,7 @@ type Config struct {
 	AdminUserIDs             []int64
 	DailySummaryHour         int
 	DailySummaryMinMessages  int
+	DailySummaryWindowHours  int
 	ReplyThreads             bool
 	ReplyThreadContextDepth  int
 	URLMaxChars              int
@@ -64,6 +65,7 @@ type Config struct {
 	ImageCacheDays           int
 	ImageMaxBytes            int
 	ImageDescribeConcurrency int
+	ImageGlobalConcurrency   int
 	ImageDescribeTimeoutSec  int
 	LLMHTTPTimeoutSec        int
 	CodexQuotaTTLSec         int
@@ -213,6 +215,7 @@ func Load() (*Config, error) {
 		AllowedGroups:            allowedGroups,
 		AdminUserIDs:             adminUserIDs,
 		DailySummaryHour:         dailySummaryHour,
+		DailySummaryWindowHours:  max(24, min(168, envIntOr("DAILY_SUMMARY_WINDOW_HOURS", 72))),
 		DailySummaryMinMessages:  envIntOr("DAILY_SUMMARY_MIN_MESSAGES", 10),
 		ReplyThreads:             replyThreads,
 		ReplyThreadContextDepth:  envIntOr("REPLY_THREAD_CONTEXT_DEPTH", 3),
@@ -229,6 +232,7 @@ func Load() (*Config, error) {
 		VisionModel:              strings.TrimSpace(os.Getenv("VISION_MODEL")),
 		ImageCacheDays:           envIntOr("IMAGE_CACHE_DAYS", 90),
 		ImageMaxBytes:            envIntOr("IMAGE_MAX_BYTES", 5_000_000),
+		ImageGlobalConcurrency:   envIntOr("IMAGE_GLOBAL_CONCURRENCY", 8),
 		ImageDescribeConcurrency: envIntOr("IMAGE_DESCRIBE_CONCURRENCY", 4),
 		ImageDescribeTimeoutSec:  envIntOr("IMAGE_DESCRIBE_TIMEOUT_SEC", 60),
 		LLMHTTPTimeoutSec:        envIntOr("LLM_HTTP_TIMEOUT_SEC", 180),
