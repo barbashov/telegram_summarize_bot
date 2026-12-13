@@ -14,7 +14,7 @@ fmt:
 
 # Known vulnerabilities in dependencies and the Go stdlib (reachable-call analysis).
 vulncheck:
-	go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+	go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
 # Static security analysis (SSRF, weak crypto, unsafe SQL, etc.).
 gosec:

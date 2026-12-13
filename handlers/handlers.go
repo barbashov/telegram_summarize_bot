@@ -34,7 +34,7 @@ const (
 )
 
 type telegramClient interface {
-	GetMe(ctx context.Context) (*telego.User, error)
+	GetMe(ctx context.Context) (*telego.BotFullInfo, error)
 	GetUpdates(ctx context.Context, params *telego.GetUpdatesParams) ([]telego.Update, error)
 	SendMessage(ctx context.Context, params *telego.SendMessageParams) (*telego.Message, error)
 	EditMessageText(ctx context.Context, params *telego.EditMessageTextParams) (*telego.Message, error)

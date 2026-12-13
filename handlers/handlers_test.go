@@ -23,8 +23,8 @@ type fakeTelegram struct {
 	editErr     error
 }
 
-func (f *fakeTelegram) GetMe(_ context.Context) (*telego.User, error) {
-	return &telego.User{Username: "testbot"}, nil
+func (f *fakeTelegram) GetMe(_ context.Context) (*telego.BotFullInfo, error) {
+	return &telego.BotFullInfo{Username: "testbot"}, nil
 }
 
 func (f *fakeTelegram) GetUpdates(_ context.Context, _ *telego.GetUpdatesParams) ([]telego.Update, error) {
